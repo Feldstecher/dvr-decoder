@@ -1,4 +1,4 @@
-/** Field pictures as bytes (planar 4:2:0: luma, then the two chroma planes), and the three things done to them. */
+/** Field pictures as bytes (planar 4:2:0: luma, then the two chroma planes), and the four things done to them. */
 import { LOWER, UPPER } from './marks.ts';
 import type { Parity } from './plan.ts';
 import { RecordingError } from './source.ts';
@@ -64,6 +64,20 @@ export class Fields {
         out.set(upper.subarray(from, from + row), to);
         out.set(lower.subarray(from, from + row), to + row);
         to += 2 * row;
+      }
+    }
+  }
+
+  /**
+   * Writes the lines of parity `lines` of a picture of twice the height into `out`: the field a progressive
+   * recording was made from, without the lines the recorder made up in between.
+   */
+  unbob(picture: Uint8Array, lines: Parity, out: Uint8Array): void {
+    for (const [at, row, rows] of this.planes) {
+      let from = 2 * at + lines * row;
+      for (let to = at; to < at + row * rows; to += row) {
+        out.set(picture.subarray(from, from + row), to);
+        from += 2 * row;
       }
     }
   }

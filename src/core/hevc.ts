@@ -1,10 +1,16 @@
-/** What this tool needs from an HEVC stream as it lies in an MP4: its NALs, its parameter sets, its colour tags. */
+/**
+ * What this tool needs from an HEVC stream as it lies in an MP4: its NALs, its parameter sets, its colour tags.
+ * H.264 lies in an MP4 the same way, so avc.ts takes the NAL framing and the bit reader from here.
+ */
 import { RecordingError } from './source.ts';
 
-export interface HvcConfig {
+/** The two codecs the recorder writes, by the names ffmpeg gives their bare streams. */
+export type Codec = 'hevc' | 'h264';
+
+export interface StreamConfig {
   /** Bytes of the length in front of every NAL of a sample. */
   lengthSize: number;
-  /** VPS, SPS, PPS (and whatever else the file keeps with them), without start codes. */
+  /** The parameter sets (VPS, SPS, PPS and whatever else the file keeps with them), without start codes. */
   parameterSets: Uint8Array[];
   sps: Uint8Array | null;
 }
@@ -14,7 +20,7 @@ const HVCC_HEADER_BYTES = 23;
 const NAL_SPS = 33;
 const SAR_EXTENDED = 255;
 
-export function parseHvcC(data: Uint8Array): HvcConfig {
+export function parseHvcC(data: Uint8Array): StreamConfig {
   const damaged = new RecordingError("This file's video header looks corrupted.");
   if (data.length < HVCC_HEADER_BYTES) throw damaged;
   const lengthSize = (data[21]! & 3) + 1;
@@ -59,7 +65,7 @@ export function nalType(nal: Uint8Array): number {
 }
 
 /** Appends the NALs of `samples` to the parameter sets, each behind a start code: a stream a decoder can take from its first byte. */
-export function annexB(config: HvcConfig, samples: Uint8Array[]): Uint8Array {
+export function annexB(config: StreamConfig, samples: Uint8Array[]): Uint8Array {
   let total = 0;
   for (const set of config.parameterSets) total += 4 + set.length;
   for (const sample of samples) {
@@ -81,7 +87,7 @@ export function annexB(config: HvcConfig, samples: Uint8Array[]): Uint8Array {
 }
 
 /** Colour tags and pixel shape as the stream declares them. A number is the code of ITU-T H.273; 2 means unspecified. */
-interface Vui {
+export interface Vui {
   sar: [number, number] | null;
   fullRange: boolean | null;
   primaries: number | null;
@@ -94,7 +100,7 @@ const SAR_TABLE: [number, number][] = [
   [80, 33], [18, 11], [15, 11], [64, 33], [160, 99], [4, 3], [3, 2], [2, 1],
 ];
 
-class Bits {
+export class Bits {
   private readonly b: Uint8Array;
   private at = 0;
 
@@ -130,12 +136,12 @@ class Bits {
   }
 }
 
-/** The NAL's payload with the bytes taken out that keep it free of start codes. */
-function rbsp(nal: Uint8Array): Uint8Array {
+/** The NAL's payload, behind its header of `header` bytes, with the bytes taken out that keep it free of start codes. */
+export function rbsp(nal: Uint8Array, header = 2): Uint8Array {
   const out = new Uint8Array(nal.length);
   let n = 0;
   let zeros = 0;
-  for (let i = 2; i < nal.length; i++) {
+  for (let i = header; i < nal.length; i++) {
     const v = nal[i]!;
     if (zeros >= 2 && v === 3) {
       zeros = 0;
@@ -230,26 +236,30 @@ export function parseSpsVui(sps: Uint8Array): Vui | null {
     }
     r.skip(2);                                   // temporal mvp, strong intra smoothing
     if (!r.u(1)) return null;                    // vui_parameters_present_flag
-
-    const vui: Vui = { sar: null, fullRange: null, primaries: null, transfer: null, matrix: null };
-    if (r.u(1)) {                                // aspect_ratio_info_present_flag
-      const idc = r.u(8);
-      if (idc === SAR_EXTENDED) vui.sar = [r.u(16), r.u(16)];
-      else if (idc >= 1 && idc <= SAR_TABLE.length) vui.sar = SAR_TABLE[idc - 1]!;
-    }
-    if (r.u(1)) r.skip(1);                       // overscan
-    if (r.u(1)) {                                // video_signal_type_present_flag
-      r.skip(3);
-      vui.fullRange = r.u(1) === 1;
-      if (r.u(1)) {
-        vui.primaries = r.u(8);
-        vui.transfer = r.u(8);
-        vui.matrix = r.u(8);
-      }
-    }
-    return vui;
+    return readVui(r);
   } catch (error) {
     if (error instanceof RangeError) return null;
     throw error;
   }
+}
+
+/** The beginning of the VUI, which H.264 and HEVC write alike: pixel shape, overscan, colour tags. */
+export function readVui(r: Bits): Vui {
+  const vui: Vui = { sar: null, fullRange: null, primaries: null, transfer: null, matrix: null };
+  if (r.u(1)) {                                  // aspect_ratio_info_present_flag
+    const idc = r.u(8);
+    if (idc === SAR_EXTENDED) vui.sar = [r.u(16), r.u(16)];
+    else if (idc >= 1 && idc <= SAR_TABLE.length) vui.sar = SAR_TABLE[idc - 1]!;
+  }
+  if (r.u(1)) r.skip(1);                         // overscan
+  if (r.u(1)) {                                  // video_signal_type_present_flag
+    r.skip(3);
+    vui.fullRange = r.u(1) === 1;
+    if (r.u(1)) {
+      vui.primaries = r.u(8);
+      vui.transfer = r.u(8);
+      vui.matrix = r.u(8);
+    }
+  }
+  return vui;
 }

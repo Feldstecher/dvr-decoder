@@ -2,7 +2,7 @@
 import { type ByteSource, RecordingError } from './source.ts';
 
 export interface VideoTrack {
-  /** Sample entry type, 'hvc1' or 'hev1' for the recorder's files. */
+  /** Sample entry type: 'hvc1' or 'hev1' for the recorder's field recordings, 'avc1' for its progressive ones. */
   codec: string;
   width: number;
   height: number;
@@ -20,6 +20,7 @@ export interface VideoTrack {
   /** True when samples are not stored in display order. */
   reordered: boolean;
   hvcC: Uint8Array | null;
+  avcC: Uint8Array | null;
   /** Pixel shape from the sample entry: [horizontal, vertical] spacing. */
   pasp: [number, number] | null;
 }
@@ -154,9 +155,11 @@ function readTrack(b: Uint8Array, mdhd: Box, stbl: Box, fileSize: number): Video
   const width = (b[entry.start + VISUAL_WIDTH_OFFSET]! << 8) | b[entry.start + VISUAL_WIDTH_OFFSET + 1]!;
   const height = (b[entry.start + VISUAL_HEIGHT_OFFSET]! << 8) | b[entry.start + VISUAL_HEIGHT_OFFSET + 1]!;
   let hvcC: Uint8Array | null = null;
+  let avcC: Uint8Array | null = null;
   let pasp: [number, number] | null = null;
   for (const x of boxes(b, entry.start + VISUAL_ENTRY_FIXED_BYTES, entry.end)) {
     if (x.type === 'hvcC') hvcC = b.slice(x.start, x.end);
+    if (x.type === 'avcC') avcC = b.slice(x.start, x.end);
     if (x.type === 'pasp' && x.end - x.start >= 8) pasp = [u32(b, x.start), u32(b, x.start + 4)];
   }
 
@@ -231,5 +234,5 @@ function readTrack(b: Uint8Array, mdhd: Box, stbl: Box, fileSize: number): Video
     for (let i = 0; i < count && !reordered; i++) reordered = u32(b, ctts.start + 12 + 8 * i) !== 0;
   }
 
-  return { codec, width, height, timescale, created, sampleCount, offsets, sizes, deltas, sync, reordered, hvcC, pasp };
+  return { codec, width, height, timescale, created, sampleCount, offsets, sizes, deltas, sync, reordered, hvcC, avcC, pasp };
 }

@@ -33,7 +33,7 @@ export class FileSource implements ByteSource {
 /** Decodes a batch the way the page does, with the installed ffmpeg in place of the WebAssembly one. */
 export function nativeDecoder(recording: Recording, src: ByteSource): (batch: Batch) => Uint8Array {
   return (batch) => {
-    const run = spawnSync('ffmpeg', ['-v', 'error', '-f', 'hevc', '-i', '-', '-map', '0:v:0', '-fps_mode', 'passthrough', '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-'], {
+    const run = spawnSync('ffmpeg', ['-v', 'error', '-f', recording.codec, '-i', '-', '-map', '0:v:0', '-fps_mode', 'passthrough', '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-'], {
       input: batchStream(recording, src, batch),
       maxBuffer: 1 << 30,
     });

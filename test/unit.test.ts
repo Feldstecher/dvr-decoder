@@ -5,6 +5,7 @@ import { DEFAULT_SETTINGS, encodeArgs, outputName } from '../src/core/args.ts';
 import { Fields } from '../src/core/fields.ts';
 import { containerBytes, fitBitrate, lowerBitrate } from '../src/core/fit.ts';
 import { FrameSource } from '../src/core/frames.ts';
+import { parseAvcC, parseSpsVui as parseAvcSpsVui } from '../src/core/avc.ts';
 import { annexB, parseHvcC } from '../src/core/hevc.ts';
 import { headerDate, knownDate } from '../src/core/mp4.ts';
 import { BLACK, FIELD, type Kind, type Lines, LOWER, type Mark, MarkReader, NOLINES, NOTICE, parseMark, REPEAT, UPPER } from '../src/core/marks.ts';
@@ -19,6 +20,7 @@ const makes = (slots: Slot[]) => slots.map((s) => s.make);
 
 const UUID = [0xa8, 0x96, 0xe9, 0x84, 0xe1, 0xf1, 0xd6, 0xe5, 0x9b, 0x9c, 0x78, 0xc1, 0xa7, 0x6d, 0x69, 0xaf];
 const markNal = (text: string) => Uint8Array.from([0x4e, 0x01, 5, 35, ...UUID, ...Buffer.from(text, 'latin1'), 0x80]);
+const avcMarkNal = (text: string) => Uint8Array.from([0x06, 5, 35, ...UUID, ...Buffer.from(text, 'latin1'), 0x80]);
 const withLength = (...nals: Uint8Array[]) =>
   Uint8Array.from(nals.flatMap((n) => [0, 0, n.length >> 8, n.length & 255, ...n]));
 
@@ -143,6 +145,23 @@ test('a mark belongs to the next picture that starts', () => {
   assert.equal(new MarkReader(4).sample(Uint8Array.from([0, 0, 0, 9, 1, 2])), false);   // a length past the end
 });
 
+test('the same mark in H.264, where a slice says in its first bit whether a picture starts', () => {
+  const nal = avcMarkNal('10n0000230a00000001');                               // as a progressive recording begins
+  assert.deepEqual(parseMark(nal, 'h264'), { lines: UPPER, kind: FIELD, field: 0x230a, epoch: 1 });
+  assert.equal(parseMark(nal), null);                                           // not an HEVC message
+  assert.equal(parseMark(markNal('11r0001a3f100000002'), 'h264'), null);        // nor the other way round
+  assert.equal(parseMark(nal.subarray(0, 37), 'h264'), null);
+
+  const reader = new MarkReader(4, 'h264');
+  const idr = Uint8Array.from([0x65, 0xb8, 0x27, 0xff]);
+  const first = Uint8Array.from([0x61, 0xe1, 0xcf, 0xff]);
+  const more = Uint8Array.from([0x61, 0x21, 0xcf, 0xff]);                       // a later slice of the same picture
+  assert.ok(reader.sample(withLength(nal, idr)));
+  assert.ok(reader.sample(withLength(first, more)));
+  assert.ok(reader.sample(withLength(avcMarkNal('11n0000230c00000001'), first)));
+  assert.deepEqual(reader.marks.map((mark) => mark?.field), [0x230a, undefined, 0x230c]);
+});
+
 test('moving a picture half a line, and weaving', () => {
   const fields = new Fields(4, 4);
   const rows = (...values: number[]) => values.flatMap((v) => [v, v, v, v]);
@@ -158,6 +177,13 @@ test('moving a picture half a line, and weaving', () => {
   fields.weave(picture, down, frame);
   assert.deepEqual([...frame], [...rows(10, 15, 20, 25, 30, 35, 40, 40), ...half(100, 110, 120, 120), ...half(60, 70, 80, 80)]);
   assert.deepEqual([...fields.black], [...rows(16, 16, 16, 16), ...half(128, 128), ...half(128, 128)]);
+
+  // A progressive picture gives back the field on either of its parities.
+  const field = new Uint8Array(fields.size);
+  fields.unbob(frame, UPPER, field);
+  assert.deepEqual([...field], [...picture]);
+  fields.unbob(frame, LOWER, field);
+  assert.deepEqual([...field], [...down]);
 });
 
 test('frames: pairs of periods, an odd one at the end paired with itself', () => {
@@ -204,8 +230,25 @@ test('parameter sets and samples become a stream with start codes', () => {
   assert.deepEqual([...stream], [0, 0, 0, 1, 0x40, 1, 9, 0, 0, 0, 1, 0x42, 1, 0, 0, 0, 1, 0x26, 1, 0x80, 0, 0, 0, 1, 7]);
 });
 
+test("H.264 parameter sets, and what the recorder's say about colour and pixel shape", () => {
+  // The header of a progressive recording, as the goggles wrote it.
+  const sps = Buffer.from('67640034ac4d01407b602d4040405000003e90001d4c00f1c32a', 'hex');
+  const pps = Buffer.from('68ee3cb0', 'hex');
+  const avcC = Uint8Array.from([1, 0x64, 0, 0x34, 0xff, 0xe1, 0, sps.length, ...sps, 1, 0, pps.length, ...pps, 0xfd, 0xf8, 0xf8, 0]);
+  const config = parseAvcC(avcC);
+  assert.equal(config.lengthSize, 4);
+  assert.deepEqual(config.parameterSets.map((set) => [...set]), [[...sps], [...pps]]);
+  assert.deepEqual([...config.sps!], [...sps]);
+  assert.deepEqual(parseAvcSpsVui(config.sps!), { sar: [1, 1], fullRange: false, primaries: 1, transfer: 1, matrix: 1 });
+  assert.equal(parseAvcSpsVui(sps.subarray(0, 12)), null);                      // cut short
+  assert.throws(() => parseAvcC(avcC.subarray(0, 20)), /header looks corrupted/);
+  const stream = annexB(config, [withLength(Uint8Array.from([0x65, 0xb8]))]);
+  assert.deepEqual([...stream], [0, 0, 0, 1, ...sps, 0, 0, 0, 1, ...pps, 0, 0, 0, 1, 0x65, 0xb8]);
+});
+
 test('output names', () => {
   assert.equal(outputName('VISR_0007_UNPROCESSED.mp4'), 'VISR_0007.mp4');
+  assert.equal(outputName('VISR_0290.mp4'), 'VISR_0290_PROCESSED.mp4');        // a progressive recording
   assert.equal(outputName('visr_0007_unprocessed.MP4'), 'visr_0007.mp4');
   assert.equal(outputName('ANALOG_0049.MP4'), 'ANALOG_0049_PROCESSED.mp4');
   assert.equal(outputName('clip'), 'clip_PROCESSED.mp4');
@@ -269,6 +312,13 @@ test('the encoder is told a quality, a bitrate, or one of the two runs for a siz
   assert.deepEqual(withDate.slice(-3), ['-movflags', '+faststart', '/out.mp4']);
   assert.equal(after(encodeArgs(dated, plan, DEFAULT_SETTINGS, '/in', '/out.mp4', { run: 2, log: '/pass', bitrate: 410 }), '-metadata'), after(withDate, '-metadata'));
   assert.ok(!encodeArgs(dated, plan, DEFAULT_SETTINGS, '/in', '/size', { run: 1, log: '/pass' }).includes('-metadata'));
+
+  // Field pictures have pixels half as tall as the output's; a progressive recording's are the output's already.
+  assert.match(after(quality, '-vf')!, /setsar=2\/2$/);
+  const progressive = { ...recording, progressive: true, sar: [1, 1] } as Recording;
+  const full = encodeArgs(progressive, plan, DEFAULT_SETTINGS, '/in', '/out.mp4');
+  assert.match(after(full, '-vf')!, /setsar=1\/1$/);
+  assert.equal(after(full, '-s'), '640x480');
 });
 
 test("a recording's date: the header's seconds since 1904, none from a clock that was never set", () => {

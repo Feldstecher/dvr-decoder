@@ -14,6 +14,12 @@ that ignores the shape the file declares (the goggles' own does). This puts the 
   interlaced  two fields per frame, coded and flagged as interlaced H.264                  (29.97 / 25 per second)
   weave       one picture per field: that field and the one before it, not deinterlaced    (59.94 / 50 per second)
 
+Newer goggles software records progressive H.264 instead, as VISR_<number>.mp4 (640 x 480 NTSC, 640 x 576 PAL):
+every picture is still one field, with the lines in between made up from its own. Such a file plays as it is.
+Converting it takes the received lines back out of each picture and treats them like the fields above, so that
+two fields give the detail of a full frame again. The recorder's compression has already been through those
+lines, and what it drew over the picture (its OSD) is taken apart and put together with them.
+
 Which lines a picture holds, and whether it is a new field, a repeated picture or a black one, is read from
 the mark the recorder writes with every picture (plugins/analog-video/src/dvr/g3_dvr_fieldmark.h). The output
 keeps the recording's timeline: one field period per picture, a held sample as many as it lasts. Where the
@@ -45,17 +51,24 @@ UUID = bytes.fromhex("a896e984e1f1d6e59b9c78c1a76d69af")
 UPPER, LOWER, NOLINES = 0, 1, 2
 FIELD, REPEAT, BLACK, NOTICE = "n", "r", "b", "i"
 
-# HEVC NAL and Visor field-mark SEI layout constants (ITU-T H.265 Table 7-1 / Annex D).
+# HEVC NAL constants (ITU-T H.265 Table 7-1 / Annex D).
 NAL_VCL_LIMIT = 32
 NAL_PREFIX_SEI = 39
-FIRST_SLICE_FLAG = 0x80
+FIRST_SLICE_FLAG = 0x80  # first_slice_segment_in_pic_flag, in the byte behind the 2-byte NAL header
 SEI_USER_DATA_UNREGISTERED = 5
-MARK_HEADER_BYTES = 4
+HEVC_NAL_HEADER_BYTES = 2
+
+# H.264 NAL constants (ITU-T H.264 Table 7-1).
+AVC_NAL_TYPE_MASK = 31
+AVC_NAL_SLICES = (1, 5)  # coded slice of a non-IDR picture, of an IDR picture
+AVC_NAL_SEI = 6
+AVC_NAL_HEADER_BYTES = 1  # the byte behind it starts with first_mb_in_slice, whose 0 is the single bit 1
+
+# Visor field-mark SEI layout behind the NAL header: 2-byte SEI header, 16-byte UUID, 19 ASCII characters.
+SEI_HEADER_BYTES = 2
 MARK_UUID_BYTES = 16
 MARK_TEXT_BYTES = 19
 MARK_PAYLOAD_BYTES = MARK_UUID_BYTES + MARK_TEXT_BYTES  # 35
-MARK_MIN_NAL_BYTES = MARK_HEADER_BYTES + MARK_PAYLOAD_BYTES  # 39
-MARK_TEXT_OFFSET = MARK_HEADER_BYTES + MARK_UUID_BYTES  # 20
 
 # Decoder field-counter bit flags and wraparound mask.
 UNKNOWN_FIELD_BIT = 0x80000000  # bit 31 marks an unknown/unreliable decoder field counter
@@ -67,6 +80,9 @@ NEUTRAL_CHROMA = 128
 
 NTSC_FIELD_HEIGHT = 240
 PAL_FIELD_HEIGHT = 288
+# A progressive recording's pictures have the lines of a whole frame.
+NTSC_FRAME_HEIGHT = 480
+PAL_FRAME_HEIGHT = 576
 
 # The recorder's own test: a clock reading earlier than the start of 2020 was never set, and is no date.
 CLOCK_SET_AFTER = 1577836800
@@ -91,19 +107,28 @@ class Mark:
         return f"{'01x'[self.lines]}{self.kind}{self.field:08x}/{self.epoch:x}"
 
 
-def parse_mark(nal):
-    """The mark in one NAL (without start code), or None."""
-    if len(nal) < MARK_MIN_NAL_BYTES:
+def is_sei(nal, codec):
+    if codec == "h264":
+        return nal[0] & AVC_NAL_TYPE_MASK == AVC_NAL_SEI
+    return (nal[0] >> 1) & 63 == NAL_PREFIX_SEI
+
+
+def parse_mark(nal, codec="hevc"):
+    """The mark in one NAL (without start code) of a stream of `codec`, or None."""
+    # The message is the same in both codecs; only the NAL header in front of it differs in length.
+    sei = AVC_NAL_HEADER_BYTES if codec == "h264" else HEVC_NAL_HEADER_BYTES
+    uuid = sei + SEI_HEADER_BYTES
+    text_at = uuid + MARK_UUID_BYTES
+    if len(nal) < text_at + MARK_TEXT_BYTES:
         return None
-    nal_type = (nal[0] >> 1) & 63
-    if nal_type != NAL_PREFIX_SEI:
+    if not is_sei(nal, codec):
         return None
-    if nal[2] != SEI_USER_DATA_UNREGISTERED or nal[3] != MARK_PAYLOAD_BYTES:
+    if nal[sei] != SEI_USER_DATA_UNREGISTERED or nal[sei + 1] != MARK_PAYLOAD_BYTES:
         return None
-    if nal[MARK_HEADER_BYTES:MARK_TEXT_OFFSET] != UUID:
+    if nal[uuid:text_at] != UUID:
         return None
 
-    text = nal[MARK_TEXT_OFFSET : MARK_TEXT_OFFSET + MARK_TEXT_BYTES]
+    text = nal[text_at : text_at + MARK_TEXT_BYTES]
     if text[0:1] != b"1":
         return None
     try:
@@ -117,8 +142,15 @@ def parse_mark(nal):
     return Mark(lines, kind, field, epoch)
 
 
-def marks_of(stream):
-    """One entry per picture of an Annex-B HEVC stream: its mark or None."""
+def is_first_slice(nal, codec):
+    """Whether this NAL is the slice a picture starts with."""
+    if codec == "h264":
+        return nal[0] & AVC_NAL_TYPE_MASK in AVC_NAL_SLICES and bool(nal[AVC_NAL_HEADER_BYTES] & FIRST_SLICE_FLAG)
+    return (nal[0] >> 1) & 63 < NAL_VCL_LIMIT and bool(nal[HEVC_NAL_HEADER_BYTES] & FIRST_SLICE_FLAG)
+
+
+def marks_of(stream, codec="hevc"):
+    """One entry per picture of an Annex-B HEVC or H.264 stream: its mark or None."""
     out = []
     pending = None
     pos = stream.find(b"\x00\x00\x01")
@@ -128,13 +160,12 @@ def marks_of(stream):
         nxt = stream.find(b"\x00\x00\x01", start)
         end = n if nxt < 0 else nxt
         if start + 3 <= end:
-            kind = (stream[start] >> 1) & 63
-            if kind == NAL_PREFIX_SEI:
-                mark = parse_mark(stream[start:end].rstrip(b"\x00"))
+            nal = stream[start:end]
+            if is_sei(nal, codec):
+                mark = parse_mark(nal.rstrip(b"\x00"), codec)
                 if mark is not None:
                     pending = mark
-            elif kind < NAL_VCL_LIMIT and (stream[start + 2] & FIRST_SLICE_FLAG):
-                # First slice of a picture.
+            elif is_first_slice(nal, codec):
                 out.append(pending)
                 pending = None
         pos = nxt
@@ -214,7 +245,7 @@ def plan_slots(marks, spans, first_guess=None):
 
 
 class Fields:
-    """Field pictures as bytes (NV12), and the three things done to them."""
+    """Field pictures as bytes (NV12), and the four things done to them."""
 
     def __init__(self, width, height):
         self.w = width
@@ -264,6 +295,16 @@ class Fields:
                 view[d : d + w] = upper[s : s + w]
                 view[d + w : d + 2 * w] = lower[s : s + w]
         return out
+
+    def unbob(self, picture, lines):
+        """The lines of parity `lines` of a picture of twice the height: the field a progressive recording was
+        made from, without the lines the recorder made up in between."""
+        if len(picture) != 2 * (self.ysize + self.csize) or lines not in (UPPER, LOWER):
+            raise ValueError("not a progressive picture, or no field lines to take from it")
+        # NV12 rows are `w` bytes in both planes, and the luma plane has an even number of them, so a row's
+        # parity within its plane is its parity within the picture.
+        w = self.w
+        return b"".join(picture[i : i + w] for i in range(lines * w, len(picture), 2 * w))
 
 
 def run_json(cmd):
@@ -360,13 +401,13 @@ def guess_first_parity(path, fields, pairs=DEFAULT_PARITY_PAIRS):
     return parity, votes, index - 1
 
 
-def read_marks(path):
+def read_marks(path, codec="hevc"):
     cmd = [
         "ffmpeg", "-v", "error", "-i", path, "-map", "0:v:0",
-        "-c", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", "-",
+        "-c", "copy", "-bsf:v", f"{codec}_mp4toannexb", "-f", codec, "-",
     ]
     stream = subprocess.run(cmd, check=True, capture_output=True).stdout
-    return marks_of(stream)
+    return marks_of(stream, codec)
 
 
 def describe(marks, spans, counts, order):
@@ -399,7 +440,7 @@ def describe(marks, spans, counts, order):
     )
 
 
-def parse_sar(raw_sar):
+def parse_sar(raw_sar, default=(1, 2)):
     try:
         parts = raw_sar.split(":")
         sn = int(parts[0])
@@ -408,7 +449,7 @@ def parse_sar(raw_sar):
             return sn, sd
     except (ValueError, IndexError):
         pass
-    return 1, 2
+    return default
 
 
 def colour_flags(info):
@@ -459,14 +500,22 @@ def progress_bar(total, stream):
 
 def convert(args):
     info, pts = probe(args.input)
-    if info["codec_name"] != "hevc":
-        sys.exit(f"{args.input}: {info['codec_name']} video, expected the recorder's HEVC")
+    codec = info["codec_name"]
     w = int(info["width"])
     h = int(info["height"])
-    if h not in (NTSC_FIELD_HEIGHT, PAL_FIELD_HEIGHT):
+    # The recorder's two kinds of file: field pictures in HEVC, or full-height pictures in H.264.
+    progressive = codec == "h264" and h in (NTSC_FRAME_HEIGHT, PAL_FRAME_HEIGHT)
+    if codec != "hevc" and not progressive:
+        sys.exit(f"{args.input}: {codec} video, {w} x {h}: expected the recorder's HEVC fields or progressive H.264")
+    if not progressive and h not in (NTSC_FIELD_HEIGHT, PAL_FIELD_HEIGHT):
         sys.exit(f"{args.input}: {w} x {h}, not a recording of field pictures (240 or 288 lines)")
 
-    marks = read_marks(args.input)
+    marks = read_marks(args.input, codec)
+    if progressive:
+        # Only its mark says which lines of a progressive picture were received.
+        h //= 2
+        if not marks or marks[0] is None:
+            sys.exit(f"{args.input}: progressive video without field marks: not a recording, or converted already")
     if len(marks) != len(pts):
         sys.exit(f"{args.input}: {len(marks)} pictures in the stream but {len(pts)} samples in the file")
 
@@ -489,12 +538,17 @@ def convert(args):
         return 0
     if not slots:
         sys.exit(f"{args.input}: no footage pictures (only the notice card)")
+    if progressive:
+        lost = next((i for i, m in enumerate(marks) if m is None or (m.kind in (FIELD, REPEAT) and m.lines == NOLINES)), None)
+        if lost is not None:
+            sys.exit(f"{args.input}: picture {lost + 1} does not say which of its lines were received; the file plays as it is")
 
     tb_num, tb_den = (int(x) for x in info["time_base"].split("/"))
     field_rate = f"{tb_den}/{tb_num * tick}"  # one field period is `tick` time-base units
     frame_rate = f"{tb_den}/{tb_num * tick * 2}"
-    sn, sd = parse_sar(info.get("sample_aspect_ratio", "1:2"))
-    out_sar = f"{2 * sn}/{sd}"
+    # A field picture has half the lines of the output, so its pixels are half as tall as the output's.
+    sn, sd = parse_sar(info.get("sample_aspect_ratio", ""), (1, 1) if progressive else (1, 2))
+    out_sar = f"{sn}/{sd}" if progressive else f"{2 * sn}/{sd}"
     par = "tff" if order == UPPER else "bff"
     colour = colour_flags(info)
     size = f"{w}x{2 * h}"
@@ -544,7 +598,7 @@ def convert(args):
     enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE)
     dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE)
 
-    psize = fields.ysize + fields.csize
+    psize = (fields.ysize + fields.csize) * (2 if progressive else 1)
     at = -1
     picture = None
     held = None  # previous period's field (weave), or first field of an open pair
@@ -557,6 +611,10 @@ def convert(args):
             if len(picture) < psize:
                 sys.exit(f"the decoder gave {at + 1} pictures, the file lists {len(marks)}")
             at += 1
+            if progressive:
+                # The field this picture was made from. One without field lines is a black picture.
+                lines = marks[at].lines
+                picture = fields.unbob(picture, lines) if lines != NOLINES else fields.black
         if make == "black":
             return fields.black
         if make in ("shift", "insert"):
@@ -722,6 +780,20 @@ def selftest():
     got = marks_of(stream)
     check(len(got) == 2 and got[0].field == 0x1A3F1 and got[1] is None)
 
+    # The same mark in H.264: a one-byte NAL header, and slices that say in their first bit whether a picture starts.
+    avc_nal = bytes([0x06, 5, 35]) + UUID + b"10n0000230a00000001" + b"\x80"
+    m = parse_mark(avc_nal, "h264")
+    check(m is not None and m.lines == UPPER and m.kind == FIELD and m.field == 0x230A and m.epoch == 1)
+    check(parse_mark(avc_nal) is None and parse_mark(nal, "h264") is None and parse_mark(avc_nal[:37], "h264") is None)
+    stream = (
+        b"\x00\x00\x00\x01" + avc_nal
+        + b"\x00\x00\x00\x01\x65\xb8\x27\xff"
+        + b"\x00\x00\x01\x61\x21\xcf\xff"
+        + b"\x00\x00\x00\x01\x61\xe1\xcf\xff"
+    )
+    got = marks_of(stream, "h264")
+    check(len(got) == 2 and got[0].field == 0x230A and got[1] is None)
+
     # Shifting half a line and weaving.
     fl = Fields(4, 4)
     pic = bytes([10] * 4 + [20] * 4 + [30] * 4 + [40] * 4) + bytes([100] * 4 + [120] * 4)
@@ -736,6 +808,8 @@ def selftest():
     expected_frame_y = bytes([10] * 4 + [15] * 4 + [20] * 4 + [25] * 4 + [30] * 4 + [35] * 4 + [40] * 4 + [40] * 4)
     check(bytes(frame[:32]) == expected_frame_y)
     check(bytes(frame[32:]) == bytes([100] * 4 + [110] * 4 + [120] * 4 + [120] * 4))
+    # A progressive picture gives back the field on either of its parities.
+    check(fl.unbob(frame, UPPER) == pic and fl.unbob(frame, LOWER) == down)
     check(spans_of([0, 1001, 2002, 5005, 6006]) == ([1, 1, 3, 1, 1], 1001))
 
     # Adjacent fields can show the same percentage. Only successful encoding gets 100%.

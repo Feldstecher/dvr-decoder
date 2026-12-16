@@ -3,7 +3,8 @@
  *   1. TypeScript parses the MP4 index and SEI field marks and plans the field order.
  *   2. One ffmpeg.wasm instance runs bwdif + libx264 for the whole job, pulling woven frames from a virtual device.
  *   3. Whenever the encoder pulls a frame not yet buffered, the single-threaded decoder instance decodes the next
- *      GOP batch of raw HEVC fields (replacing the decoder instance every 64 runs to avoid the 165-run Wasm bug).
+ *      GOP batch of the recording's pictures: HEVC fields, or the full-height H.264 pictures of a progressive
+ *      recording (replacing the decoder instance every 64 runs to avoid the 165-run Wasm bug).
  *   4. With a size limit, x264 runs two passes so static/noisy sections and flight footage share the budget cleanly.
  *   5. The MP4 goes straight to a file in the origin-private file system, so its size is bounded by free disk space
  *      rather than memory (browsers without that keep it in memory, where Chrome stops at 2 GB).
@@ -15,7 +16,7 @@ import { formatClock, formatLimitMegabytes } from '../core/format.ts';
 import { UPPER } from '../core/marks.ts';
 import type { Parity } from '../core/plan.ts';
 import { knownDate } from '../core/mp4.ts';
-import { type Batch, batchStream, openRecording, type Recording } from '../core/recording.ts';
+import { type Batch, batchStream, openRecording, pictureBytes, type Recording } from '../core/recording.ts';
 import { type ByteSource, RecordingError, WindowedSource } from '../core/source.ts';
 import { type Core, diskDevice, type DiskFile, fileBytes, loadSingle, loadThreaded, readDevice, RUNS_PER_INSTANCE, writeDevice } from './ffmpeg.ts';
 import { type JobMessage, type JobRequest, OUTPUT_FOLDER, type Run } from './protocol.ts';
@@ -175,7 +176,7 @@ function inMemory(core: Core): Output {
   };
 }
 
-/** Decodes one GOP batch of raw HEVC field pictures into planar 4:2:0 bytes. */
+/** Decodes one GOP batch of the recording's pictures (HEVC or H.264) into planar 4:2:0 bytes. */
 function decoderOf(
   start: () => Core,
   recording: Recording,
@@ -203,13 +204,14 @@ function decoderOf(
     }
     filled = 0;
 
-    core.FS.writeFile('/batch.hevc', batchStream(recording, source, batch), { canOwn: true });
+    const stream = `/batch.${recording.codec}`;
+    core.FS.writeFile(stream, batchStream(recording, source, batch), { canOwn: true });
     const status = core.exec(
-      '-v', 'error', '-f', 'hevc', '-i', '/batch.hevc', '-map', '0:v:0', '-fps_mode', 'passthrough',
+      '-v', 'error', '-f', recording.codec, '-i', stream, '-map', '0:v:0', '-fps_mode', 'passthrough',
       '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '/pictures',
     );
     core.reset();
-    core.FS.unlink('/batch.hevc');
+    core.FS.unlink(stream);
 
     if (status !== 0) {
       throw new RecordingError(`Couldn't decode frames ${batch.first + 1}–${batch.first + batch.count}.`);
@@ -252,7 +254,7 @@ async function convert(job: JobRequest): Promise<void> {
   const { decoder, encoder, threads } = await loadCores(job);
   encoder.setLogger(logger('encoder'));
 
-  const pictureSize = (recording.width * recording.height * 3) / 2;
+  const pictureSize = pictureBytes(recording);
   const settings = { mode: 'deint' as const, crf: job.crf, bitrate: job.bitrate, preset: job.preset, threads };
   const conversion = prepare(recording, settings, decoderOf(decoder, recording, source, pictureSize));
   if (!conversion.plan.slots.length) {

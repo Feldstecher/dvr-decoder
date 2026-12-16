@@ -40,7 +40,8 @@ export function encodeArgs(recording: Recording, plan: Plan, settings: EncodeSet
   const { width, height, colour } = recording;
   const rate = rates(recording);
   const par = plan.order === UPPER ? 'tff' : 'bff';
-  const sar = `setsar=${2 * recording.sar[0]}/${recording.sar[1]}`;
+  // A field picture has half the lines of the output, so its pixels are half as tall as the output's.
+  const sar = `setsar=${recording.progressive ? recording.sar[0] : 2 * recording.sar[0]}/${recording.sar[1]}`;
   // The colour tags go on the raw input as well as on the output, so that no ffmpeg converts the pixels in between.
   const tags: string[] = [];
   if (colour.matrix !== null) tags.push('-colorspace', String(colour.matrix));
@@ -79,7 +80,7 @@ export function encodeArgs(recording: Recording, plan: Plan, settings: EncodeSet
   ];
 }
 
-/** VISR_0007_UNPROCESSED.mp4 becomes VISR_0007.mp4; any other name gets _PROCESSED. */
+/** VISR_0007_UNPROCESSED.mp4 becomes VISR_0007.mp4; any other name gets _PROCESSED (a progressive VISR_0007.mp4 too). */
 export function outputName(input: string): string {
   const stem = input.replace(/\.[^./\\]*$/, '');
   const stripped = stem.replace(/[ _-]?UNPROCESSED$/i, '');

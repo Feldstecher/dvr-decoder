@@ -348,7 +348,7 @@ if (samples.length) {
     await page.waitForFunction(() => document.querySelectorAll('.job.failed').length === 2, undefined, { timeout: 60_000 });
     const status = await page.locator('.job-status').allTextContents();
     await page.close();
-    assert.match(status[0]!, /Expected a raw HEVC recording from the goggles, but got H\.264 video — this file looks like it's already been processed/);
+    assert.match(status[0]!, /Expected a recording from the goggles, but got H\.264 video without field marks — this file looks like it's already been processed/);
     assert.match(status[1]!, /Couldn't find an MP4 index/);
   });
 }

@@ -1,6 +1,6 @@
 # Visor DVR Decoder
 
-Converts unprocessed analog DVR recordings from Visor goggles (`VISR_0001_UNPROCESSED.mp4`) to de-interlaced 480p60 (NTSC) or 576p50 (PAL) MP4 video.
+Converts unprocessed analog DVR recordings from Visor goggles (`VISR_0001_UNPROCESSED.mp4`) to de-interlaced 480p60 (NTSC) or 576p50 (PAL) MP4 video. Progressive recordings from newer goggles software (`VISR_0001.mp4`) are de-interlaced again from the fields they were made of.
 
 - **Web app:** drop recordings onto the page and save the converted videos. Everything runs locally in your browser via `ffmpeg.wasm`, so nothing is uploaded.
 - **Command line:** `python/dvr_deinterlace.py` runs the same conversion using your local `ffmpeg`, with additional interlaced, weave, `mcdeint`, and HEVC modes.
@@ -11,7 +11,7 @@ The goggles record one field per frame: 640×240 for NTSC (59.94 fps) or 640×28
 
 Rebuilding full-height frames means knowing whether each recorded frame holds the upper or lower lines, and the raw video stream doesn't carry that information. Because the recorder repeats a frame across short signal dropouts and skips longer gaps, assuming fields simply alternate breaks down after the first hiccup.
 
-To handle this cleanly, the recorder embeds a **field mark** with each frame as an HEVC SEI `user_data_unregistered` (type 5) message, which normal video decoders ignore. Its payload is the UUID `a896e984-e1f1-d6e5-9b9c-78c1a76d69af` followed by 19 ASCII characters:
+To handle this cleanly, the recorder embeds a **field mark** with each frame as an SEI `user_data_unregistered` (type 5) message, which normal video decoders ignore. Its payload is the UUID `a896e984-e1f1-d6e5-9b9c-78c1a76d69af` followed by 19 ASCII characters:
 
 | Characters | Meaning |
 |---|---|
@@ -22,6 +22,12 @@ To handle this cleanly, the recorder embeds a **field mark** with each frame as 
 | 8 hex digits | Decoder epoch (field numbers increment by 1 within an epoch; any other step marks a cut) |
 
 Using these marks, the decoder plans what goes into each output field slot: omit any leading notice card pictures (while still decoding the card so the first footage picture decodes cleanly), keep normal fields as recorded, shift a repeated frame by half a line when it lands on the opposite parity, output black, or insert a shifted extra field when a cut leaves two same-parity fields side by side. Older recordings made before field marks existed fall back to estimating the starting field order from the image itself, which stays accurate only until the first repeated or dropped frame.
+
+### Progressive recordings
+
+Newer goggles software records H.264 at full height instead: 640×480 for NTSC or 640×576 for PAL, named `VISR_0001.mp4`. Each frame is still a single field. The recorder fills in the lines between the received ones by averaging their neighbours, so the file plays correctly everywhere without processing, at the vertical detail of one field.
+
+These frames carry the same field mark (as an H.264 SEI message), and its field-lines character says which lines of the frame were received: `0` for the even lines, `1` for the odd ones. The decoder takes those lines back out of every frame and then treats them exactly like a field recording, so two consecutive fields combine into the detail of a full frame again. This can't undo the recorder's compression, which was applied to the full-height frames, and an OSD the recorder drew into the video goes through the same steps as the picture. A progressive file whose frames don't all say which lines were received is left alone: it plays as it is.
 
 ## Web app
 
@@ -42,7 +48,7 @@ The web app outputs progressive deinterlaced H.264 MP4 video (`bwdif` + `libx264
 
 When a max file size is set, x264 runs two passes: Pass 1 measures the natural size and gathers complexity stats across the whole recording, and Pass 2 allocates bits cleanly across both clean footage and noisy analog static so the output lands comfortably under the cap (preferring a slight undershoot over retrying). Megabytes are decimal here (`1 MB = 1,000,000 bytes`), the stricter of the two conventions.
 
-`VISR_0001_UNPROCESSED.mp4` saves as `VISR_0001.mp4`; any other filename gets `_PROCESSED` appended before `.mp4`.
+`VISR_0001_UNPROCESSED.mp4` saves as `VISR_0001.mp4`; any other filename gets `_PROCESSED` appended before `.mp4`, so a progressive `VISR_0001.mp4` saves as `VISR_0001_PROCESSED.mp4`.
 
 The converted video keeps the recording's date: the creation time from the recording's MP4 header is written into the output's header (shown as "Media created" in Windows Explorer and used by photo libraries and video editors). When the header holds no date, because the goggles' clock was not set or the recording predates dated headers, the date of the dropped file is used instead. The date the saved file shows in a file manager is still the moment it was saved; a web page cannot set that.
 
@@ -65,7 +71,7 @@ Each recording runs in its own Web Worker with two `ffmpeg.wasm` instances:
 
 1. TypeScript (`src/core`) reads the MP4 index and SEI field marks, then builds the output field plan.
 2. One `ffmpeg.wasm` instance (`@ffmpeg/core-mt` when cross-origin isolated, otherwise `@ffmpeg/core`) runs `bwdif` + `libx264` for the whole job, pulling woven frames on demand from an Emscripten virtual device.
-3. Whenever the encoder pulls a frame not yet buffered, a single-threaded `@ffmpeg/core` decoder instance decodes the next GOP batch of raw HEVC fields.
+3. Whenever the encoder pulls a frame not yet buffered, a single-threaded `@ffmpeg/core` decoder instance decodes the next GOP batch of the recording: raw HEVC fields, or the H.264 frames of a progressive recording, from which the received lines are then taken.
 
 Because `ffmpeg.wasm` 0.12.10 hits `"memory access out of bounds"` on its 165th invocation in a single instance, the worker spins up a fresh decoder instance every 64 batches from the already-compiled WebAssembly module.
 

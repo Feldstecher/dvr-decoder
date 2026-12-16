@@ -1,7 +1,8 @@
 /** Turns the planned field periods into frames of twice the height, pulled one at a time. */
 import { Fields, LOWER, UPPER } from './fields.ts';
+import type { Mark } from './marks.ts';
 import type { Parity, Plan, Slot } from './plan.ts';
-import type { Batch, Recording } from './recording.ts';
+import { type Batch, pictureBytes, type Recording } from './recording.ts';
 import { RecordingError } from './source.ts';
 
 /**
@@ -23,19 +24,29 @@ export interface PictureStore {
   picture(index: number): Uint8Array;
 }
 
-/** Decodes a batch at a time, when a picture outside the one it holds is asked for. */
+/**
+ * Decodes a batch at a time, when a picture outside the one it holds is asked for. Of a progressive recording's
+ * pictures it gives the field each was made from.
+ */
 export class BatchedPictures implements PictureStore {
   private readonly batches: Batch[];
   private readonly size: number;
   private readonly decode: (batch: Batch) => Uint8Array;
   private held = -1;
   private data: Uint8Array = new Uint8Array(0);
+  private readonly fields: Fields;
+  /** Per picture its mark, when the pictures are progressive ones; null when they are fields already. */
+  private readonly marks: (Mark | null)[] | null;
+  private readonly field: Uint8Array;
 
-  /** `decode` returns the batch's pictures one after the other, `fields.size` bytes each. */
+  /** `decode` returns the batch's pictures one after the other, `pictureBytes(recording)` bytes each. */
   constructor(recording: Recording, fields: Fields, decode: (batch: Batch) => Uint8Array) {
     this.batches = recording.batches;
-    this.size = fields.size;
+    this.size = pictureBytes(recording);
     this.decode = decode;
+    this.fields = fields;
+    this.marks = recording.progressive ? recording.marks : null;
+    this.field = new Uint8Array(recording.progressive ? fields.size : 0);
   }
 
   picture(index: number): Uint8Array {
@@ -51,7 +62,13 @@ export class BatchedPictures implements PictureStore {
       this.held = batchIndex;
     }
     const offset = (index - this.batches[this.held]!.first) * this.size;
-    return this.data.subarray(offset, offset + this.size);
+    const picture = this.data.subarray(offset, offset + this.size);
+    if (!this.marks) return picture;
+    // A progressive picture: its mark says which lines were received. One without field lines is a black picture.
+    const lines = this.marks[index]?.lines;
+    if (lines !== UPPER && lines !== LOWER) return this.fields.black;
+    this.fields.unbob(picture, lines, this.field);
+    return this.field;
   }
 
   private inHeldBatch(index: number): boolean {
