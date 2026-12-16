@@ -29,6 +29,24 @@ Newer goggles software records H.264 at full height instead: 640×480 for NTSC o
 
 These frames carry the same field mark (as an H.264 SEI message), and its field-lines character says which lines of the frame were received: `0` for the even lines, `1` for the odd ones. The decoder takes those lines back out of every frame and then treats them exactly like a field recording, so two consecutive fields combine into the detail of a full frame again. This can't undo the recorder's compression, which was applied to the full-height frames, and an OSD the recorder drew into the video goes through the same steps as the picture. A progressive file whose frames don't all say which lines were received is left alone: it plays as it is.
 
+### Negative processing reminder
+
+Some progressive recordings show two lines of instructions near the bottom during the first five seconds. The recorder inverts the luma of the letters after it draws the OSD. Each affected picture carries a complete binary mask in a separate AVC SEI NAL before its first slice. The usual 19-character field mark stays unchanged. A repeat carries the mask of the picture it repeats, even past the cutoff. Black dropout pictures have no mask.
+
+The SEI uses `user_data_unregistered` (type 5) and the standard H.264 payload size encoding. Its payload is laid out in this order.
+
+| Bytes | Meaning |
+|---|---|
+| 16 | Binary UUID `9c2357f6-98fa-4ee5-a74a-2742933a8f24` |
+| 1 | ASCII `1` for this layout and transform |
+| 16 | Four groups of four lowercase ASCII hex digits. Left and bottom margins in pixels, then columns and rows in 2×2 luma cells |
+| `ceil(columns × rows / 7)` | Row-major mask starting at the top left. Bit 7 is always one. Bits 6 through 0 carry successive cells without row padding. Unused low bits of the last byte are zero |
+| 8 | Lowercase ASCII hex CRC-32 (as in `zlib.crc32`) over the version, geometry and packed mask |
+
+The NAL ends with the usual `0x80` trailing byte, outside the payload. The packed bytes cannot emulate a start code. The current mask has 264×23 cells, 54 pixels of left margin and 26 pixels of bottom margin. Its 909-byte payload uses the size bytes `ff ff ff 90`. A keyframe cut that retains the SEIs needs no earlier frames or font data.
+
+Before extracting the field in any output mode, the decoder applies `Y = 255 − Y` to the four luma samples of each set cell, once per decoded picture. It leaves chroma alone. The transform reverses exactly before compression. Lossy H.264 can leave a small difference along the letters. Both the web app and `--marks` report recognized masks and any damaged, unknown-version or duplicate masks left unchanged. With no mask the decoder never infers one from the pixels or the timestamp.
+
 ## Web app
 
 ```bash
@@ -69,9 +87,9 @@ Cross-Origin-Embedder-Policy: require-corp
 
 Each recording runs in its own Web Worker with two `ffmpeg.wasm` instances:
 
-1. TypeScript (`src/core`) reads the MP4 index and SEI field marks, then builds the output field plan.
+1. TypeScript (`src/core`) reads the MP4 index, SEI field marks and any negative masks, then builds the output field plan.
 2. One `ffmpeg.wasm` instance (`@ffmpeg/core-mt` when cross-origin isolated, otherwise `@ffmpeg/core`) runs `bwdif` + `libx264` for the whole job, pulling woven frames on demand from an Emscripten virtual device.
-3. Whenever the encoder pulls a frame not yet buffered, a single-threaded `@ffmpeg/core` decoder instance decodes the next GOP batch of the recording: raw HEVC fields, or the H.264 frames of a progressive recording, from which the received lines are then taken.
+3. Whenever the encoder pulls a frame not yet buffered, a single-threaded `@ffmpeg/core` decoder instance decodes the next GOP batch. For progressive H.264, TypeScript removes any signalled negative lettering before taking the received lines. HEVC pictures already contain just the fields.
 
 Because `ffmpeg.wasm` 0.12.10 hits `"memory access out of bounds"` on its 165th invocation in a single instance, the worker spins up a fresh decoder instance every 64 batches from the already-compiled WebAssembly module.
 

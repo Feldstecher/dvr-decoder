@@ -158,11 +158,15 @@ export function describe(marks: (Mark | null)[], spans: number[], plan: Plan): s
   const lines = [0, 0, 0];
   let jumps = 0;
   let marked = 0;
+  let negative = 0;
+  let damaged = 0;
   let last: Mark | null = null;
 
   for (const m of marks) {
     if (m === null) continue;
     marked++;
+    if (m.negative) negative++;
+    else if (m.negative === null) damaged++;
     kinds[m.kind]++;
     if (m.kind !== FIELD) continue;
     lines[m.lines]!++;
@@ -182,7 +186,9 @@ export function describe(marks: (Mark | null)[], spans: number[], plan: Plan): s
   return (
     `${marks.length} pictures, ${marked} marked: ${kinds[FIELD]} fields (${lines[UPPER]} upper, ${lines[LOWER]} lower, ` +
     `${lines[NOLINES]} without field lines), ${kinds[REPEAT]} repeats, ${kinds[BLACK]} black, ${kinds[NOTICE]} of the notice; ` +
-    `${jumps} places where the field numbers do not count on; ${held} held field periods\n` +
+    `${jumps} places where the field numbers do not count on; ${held} held field periods` +
+    (negative ? `, ${negative} with a negative notice` : '') +
+    (damaged ? `, ${damaged} left unchanged (damaged or unknown negative notice)` : '') + '\n' +
     `output: ${firstField} field first, ${c['as-is']} periods as recorded, ` +
     `${c.shift} moved half a line, ${c.insert} put in at a cut, ${c.black} black, ${c.notice} notice pictures left out`
   );

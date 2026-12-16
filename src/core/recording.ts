@@ -100,7 +100,7 @@ export function openRecording(src: ByteSource, progress?: (done: number, total: 
     throw new RecordingError("This video uses reordered frames, which Visor DVR recordings don't produce.");
   }
 
-  const reader = new MarkReader(config.lengthSize, codec);
+  const reader = new MarkReader(config.lengthSize, codec, track);
   const last = track.sampleCount - 1;
   const total = track.offsets[last]! + track.sizes[last]!;
   for (let i = 0; i < track.sampleCount; i++) {

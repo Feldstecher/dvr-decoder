@@ -26,9 +26,9 @@ keeps the recording's timeline: one field period per picture, a held sample as m
 recording cut time out and the fields no longer alternate, one field is put in (made from its neighbour) so
 the two parities stay in step.
 
-A recording may begin with a notice: one second of a card of text that says the file needs this processing
-(plugins/analog-video/src/dvr/g3_dvr_notice.h). Its pictures are marked as the notice and are left out, so the
-output begins with the first field.
+Older recordings may begin with a marked card of text. Its pictures are left out. A progressive recording
+can instead have negative lettering over the footage. Its separate per-picture SEI gives the exact luma
+mask to invert before extracting the field. This keeps the footage, including any H.264 compression error.
 
 A recording without marks (made before the recorder wrote them) is converted by finding, from the pictures,
 which way round its fields alternate. That is right only while nothing was repeated or cut out.
@@ -44,10 +44,12 @@ import os
 import subprocess
 import sys
 import time
+import zlib
 from contextlib import contextmanager
 from datetime import datetime
 
 UUID = bytes.fromhex("a896e984e1f1d6e59b9c78c1a76d69af")
+NEGATIVE_UUID = bytes.fromhex("9c2357f698fa4ee5a74a2742933a8f24")
 UPPER, LOWER, NOLINES = 0, 1, 2
 FIELD, REPEAT, BLACK, NOTICE = "n", "r", "b", "i"
 
@@ -95,9 +97,10 @@ PARITY_COL_STRIDE = 9
 
 
 class Mark:
-    __slots__ = ("lines", "kind", "field", "epoch")
+    __slots__ = ("lines", "kind", "field", "epoch", "negative")
 
     def __init__(self, lines, kind, field, epoch):
+        self.negative = None  # absent; False means a damaged or unknown negative notice
         self.lines = lines
         self.kind = kind
         self.field = field
@@ -149,12 +152,61 @@ def is_first_slice(nal, codec):
     return (nal[0] >> 1) & 63 < NAL_VCL_LIMIT and bool(nal[HEVC_NAL_HEADER_BYTES] & FIRST_SLICE_FLAG)
 
 
-def marks_of(stream, codec="hevc"):
+def parse_negative(nal, width, height):
+    """One AVC notice mask. None for unrelated SEI, False if it cannot be safely undone."""
+    if not nal.startswith(b"\x06"):
+        return None
+    pos = 2
+    while pos < len(nal) and nal[pos] == 255:
+        pos += 1
+    if not nal.startswith(NEGATIVE_UUID, pos + 1):
+        # A corrupt size continuation can hide the UUID. Each 0xff and the
+        # 255 bytes it counts take 256 bytes together. Recognize, never apply.
+        expected = 2 + (len(nal) - 3 + 255) // 256
+        return False if nal.startswith(NEGATIVE_UUID, expected) else None
+    size = 255 * (pos - 2) + nal[pos]
+    if nal[1] != 5 or pos + 1 + size + 1 != len(nal) or nal[-1] != 0x80 or size <= len(NEGATIVE_UUID) + 17 + 8:
+        return False
+    body = nal[pos + 1 + len(NEGATIVE_UUID) : -9]
+    if body[:1] != b"1" or any(c not in b"0123456789abcdef" for c in body[1:17]):
+        return False
+    if nal[-9:-1] != f"{zlib.crc32(body):08x}".encode("ascii"):
+        return False
+    left, bottom, cols, rows = (int(body[i : i + 4], 16) for i in range(1, 17, 4))
+    top = height - bottom - 2 * rows
+    if not cols or not rows or left + 2 * cols > width or top < 0:
+        return False
+    bits = body[17:]
+    padding = len(bits) * 7 - cols * rows
+    if not 0 <= padding < 7 or min(bits) < 128 or bits[-1] & ((1 << padding) - 1):
+        return False
+    return left, top, cols, rows, bits
+
+
+def restore_negative(picture, width, mask):
+    """Undo one binary negative on the full luma plane, before taking the field out."""
+    left, top, cols, rows, bits = mask
+    out = bytearray(picture)
+    for y in range(rows):
+        row = (top + 2 * y) * width + left
+        for x in range(cols):
+            bit = y * cols + x
+            if bits[bit // 7] & (0x40 >> (bit % 7)):
+                at = row + 2 * x
+                out[at] ^= 255
+                out[at + 1] ^= 255
+                out[at + width] ^= 255
+                out[at + width + 1] ^= 255
+    return out
+
+
+def marks_of(stream, codec="hevc", picture_size=None):
     """One entry per picture of an Annex-B HEVC or H.264 stream: its mark or None."""
     out = []
     pending = None
     pos = stream.find(b"\x00\x00\x01")
     n = len(stream)
+    negative = None
     while pos >= 0:
         start = pos + 3
         nxt = stream.find(b"\x00\x00\x01", start)
@@ -162,10 +214,18 @@ def marks_of(stream, codec="hevc"):
         if start + 3 <= end:
             nal = stream[start:end]
             if is_sei(nal, codec):
-                mark = parse_mark(nal.rstrip(b"\x00"), codec)
+                nal = nal.rstrip(b"\x00")
+                mark = parse_mark(nal, codec)
                 if mark is not None:
                     pending = mark
+                elif codec == "h264" and picture_size:
+                    mask = parse_negative(nal, *picture_size)
+                    if mask is not None:
+                        negative = mask if negative is None else False  # ambiguous duplicate
             elif is_first_slice(nal, codec):
+                if pending is not None:
+                    pending.negative = negative
+                negative = None
                 out.append(pending)
                 pending = None
         pos = nxt
@@ -401,16 +461,21 @@ def guess_first_parity(path, fields, pairs=DEFAULT_PARITY_PAIRS):
     return parity, votes, index - 1
 
 
-def read_marks(path, codec="hevc"):
+def read_marks(path, codec="hevc", picture_size=None):
     cmd = [
         "ffmpeg", "-v", "error", "-i", path, "-map", "0:v:0",
         "-c", "copy", "-bsf:v", f"{codec}_mp4toannexb", "-f", codec, "-",
     ]
     stream = subprocess.run(cmd, check=True, capture_output=True).stdout
-    return marks_of(stream, codec)
+    return marks_of(stream, codec, picture_size)
 
 
 def describe(marks, spans, counts, order):
+    negative = sum(1 for m in marks if m and m.negative)
+    damaged = sum(1 for m in marks if m and m.negative is False)
+    notices = f", {negative} with a negative notice" if negative else ""
+    if damaged:
+        notices += f", {damaged} left unchanged (damaged or unknown negative notice)"
     kinds = {FIELD: 0, REPEAT: 0, BLACK: 0, NOTICE: 0}
     lines = [0, 0, 0]
     jumps = 0
@@ -433,7 +498,7 @@ def describe(marks, spans, counts, order):
     return (
         f"{len(marks)} pictures, {marked} marked: {kinds[FIELD]} fields ({lines[UPPER]} upper, {lines[LOWER]} lower, "
         f"{lines[NOLINES]} without field lines), {kinds[REPEAT]} repeats, {kinds[BLACK]} black, {kinds[NOTICE]} of the notice; "
-        f"{jumps} places where the field numbers do not count on; {held} held field periods\n"
+        f"{jumps} places where the field numbers do not count on; {held} held field periods{notices}\n"
         f"output: {first_field} field first, {counts['as-is']} periods as recorded, "
         f"{counts['shift']} moved half a line, {counts['insert']} put in at a cut, {counts['black']} black, "
         f"{counts['notice']} notice pictures left out"
@@ -510,7 +575,7 @@ def convert(args):
     if not progressive and h not in (NTSC_FIELD_HEIGHT, PAL_FIELD_HEIGHT):
         sys.exit(f"{args.input}: {w} x {h}, not a recording of field pictures (240 or 288 lines)")
 
-    marks = read_marks(args.input, codec)
+    marks = read_marks(args.input, codec, (w, h) if progressive else None)
     if progressive:
         # Only its mark says which lines of a progressive picture were received.
         h //= 2
@@ -612,6 +677,8 @@ def convert(args):
                 sys.exit(f"the decoder gave {at + 1} pictures, the file lists {len(marks)}")
             at += 1
             if progressive:
+                if marks[at].negative:
+                    picture = restore_negative(picture, w, marks[at].negative)
                 # The field this picture was made from. One without field lines is a black picture.
                 lines = marks[at].lines
                 picture = fields.unbob(picture, lines) if lines != NOLINES else fields.black
@@ -793,6 +860,29 @@ def selftest():
     )
     got = marks_of(stream, "h264")
     check(len(got) == 2 and got[0].field == 0x230A and got[1] is None)
+
+    # Two diagonal 2 x 2 cells, two pixels from the left and bottom. A mask lasts just one picture.
+    prefix = bytes([6, 5, 42]) + NEGATIVE_UUID
+    notice = prefix + b"10002000200020002\xc8a5e6bb05\x80"
+    mask = parse_negative(notice, 8, 8)
+    check(mask == (2, 2, 2, 2, b"\xc8"))
+    src = bytes(range(96))
+    inv = restore_negative(src, 8, mask)
+    check([i for i in range(len(src)) if inv[i] != src[i]] == [18, 19, 26, 27, 36, 37, 44, 45])
+    check(restore_negative(inv, 8, mask) == src)
+    check(parse_negative(notice, 5, 8) is False and parse_negative(notice, 8, 5) is False)
+    check(parse_negative(prefix + b"20002000200020002\xc84f606667\x80", 8, 8) is False)
+    check(parse_negative(prefix + b"10002000200020002\xc9d2e18b93\x80", 8, 8) is False)
+    check(parse_negative(notice[:-1], 8, 8) is False and parse_negative(avc_nal, 8, 8) is None)
+    check(parse_negative(notice[:2] + b"\xff" + notice[3:], 8, 8) is False)
+    bad = notice[:-2] + b"6\x80"
+    sc = b"\x00\x00\x00\x01"
+    first = b"\x65\xb8\x27\xff"
+    stream = sc + sc.join([notice, avc_nal, first, avc_nal, bad, first, avc_nal, notice, notice, first, avc_nal, first])
+    got = marks_of(stream, "h264", (8, 8))
+    check([m.negative for m in got] == [mask, False, False, None])
+    order, slots, c = plan_slots(got, [1] * 4)
+    check("1 with a negative notice, 2 left unchanged" in describe(got, [1] * 4, c, order))
 
     # Shifting half a line and weaving.
     fl = Fields(4, 4)

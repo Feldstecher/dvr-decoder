@@ -1,14 +1,16 @@
 // Checks that need nothing but Node: the same cases as the reference script's --selftest, and a few of this tool's own.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { crc32 } from 'node:zlib';
 import { DEFAULT_SETTINGS, encodeArgs, outputName } from '../src/core/args.ts';
 import { Fields } from '../src/core/fields.ts';
 import { containerBytes, fitBitrate, lowerBitrate } from '../src/core/fit.ts';
-import { FrameSource } from '../src/core/frames.ts';
+import { BatchedPictures, FrameSource } from '../src/core/frames.ts';
 import { parseAvcC, parseSpsVui as parseAvcSpsVui } from '../src/core/avc.ts';
 import { annexB, parseHvcC } from '../src/core/hevc.ts';
 import { headerDate, knownDate } from '../src/core/mp4.ts';
 import { BLACK, FIELD, type Kind, type Lines, LOWER, type Mark, MarkReader, NOLINES, NOTICE, parseMark, REPEAT, UPPER } from '../src/core/marks.ts';
+import { parseNegative, restoreNegative } from '../src/core/negative.ts';
 import { describe, type Plan, planSlots, type Slot, spansOf } from '../src/core/plan.ts';
 import type { Recording } from '../src/core/recording.ts';
 
@@ -160,6 +162,76 @@ test('the same mark in H.264, where a slice says in its first bit whether a pict
   assert.ok(reader.sample(withLength(first, more)));
   assert.ok(reader.sample(withLength(avcMarkNal('11n0000230c00000001'), first)));
   assert.deepEqual(reader.marks.map((mark) => mark?.field), [0x230a, undefined, 0x230c]);
+});
+
+// A two-by-two diagonal of cells, two pixels from the left and bottom. Use the platform CRC as a reference.
+function negativeNal(header = '10002000200020002', bits = [0xc8]) {
+  const body = Buffer.from([...Buffer.from(header), ...bits]);
+  const payload = [...Buffer.from('9c2357f698fa4ee5a74a2742933a8f24', 'hex'), ...body,
+    ...Buffer.from(crc32(body).toString(16).padStart(8, '0'))];
+  const size = [...new Array(Math.floor(payload.length / 255)).fill(255), payload.length % 255];
+  return Uint8Array.from([6, 5, ...size, ...payload, 0x80]);
+}
+
+test('a negative notice inverts only the indicated luma squares and survives a reused input window', () => {
+  const nal = negativeNal();
+  const mask = parseNegative(nal, 8, 8);
+  assert.ok(mask);
+  nal.fill(0);
+  const picture = Uint8Array.from({ length: 96 }, (_, i) => i);
+  const original = picture.slice();
+  restoreNegative(picture, 8, mask);
+  const expected = original.slice();
+  for (const i of [18, 19, 26, 27, 36, 37, 44, 45]) expected[i] ^= 255;
+  assert.deepEqual(picture, expected);
+  restoreNegative(picture, 8, mask);
+  assert.deepEqual(picture, original);
+  // A size spanning multiple 0xff bytes and a cell row crossing byte boundaries.
+  const large = negativeNal('10036001a01080017', new Array(868).fill(0x80));
+  assert.equal(parseNegative(large, 640, 480)?.top, 408);
+  assert.equal(parseNegative(large, 640, 576)?.top, 504);
+  large[2] = 254;   // damaged first size byte, UUID still identifiable
+  assert.equal(parseNegative(large, 640, 480), null);
+});
+
+test('invalid negative notices are reported and affect only their own picture', () => {
+  const nal = negativeNal();
+  const wrongCrc = nal.slice();
+  wrongCrc[wrongCrc.length - 10] ^= 0x40;
+  const wrongSize = nal.slice();
+  wrongSize[2]++;
+  for (const bad of [wrongCrc, wrongSize, nal.subarray(0, -1), negativeNal('20002000200020002'),
+    negativeNal('10002000200000002'), negativeNal('10002000200020004'), negativeNal('10005000200020002'),
+    negativeNal(undefined, [0x48]), negativeNal(undefined, [0xc9]), negativeNal(undefined, [0xc8, 0x80])]) {
+    assert.equal(parseNegative(bad, 8, 8), null);
+  }
+  const other = nal.slice();
+  other[3] ^= 1;
+  assert.equal(parseNegative(other, 8, 8), undefined);
+  const mark = avcMarkNal('10n0000230a00000001');
+  const first = Uint8Array.of(0x65, 0xb8, 0xff);
+  const more = Uint8Array.of(0x61, 0x21, 0xff);
+  const reader = new MarkReader(4, 'h264', { width: 8, height: 8 });
+  assert.ok(reader.sample(withLength(nal, mark, other, first, more)));
+  assert.ok(reader.sample(withLength(mark, wrongCrc, first)));
+  assert.ok(reader.sample(withLength(mark, nal, nal, first)));
+  assert.ok(reader.sample(withLength(mark, first)));
+  const marks = reader.marks;
+  assert.deepEqual(marks.map((mark) => mark?.negative), [parseNegative(nal, 8, 8), null, null, undefined]);
+  assert.match(describe(marks, ones(4), planSlots(marks, ones(4))), /1 with a negative notice, 2 left unchanged \(damaged or unknown negative notice\)/);
+});
+
+test('a decoded picture is restored once before either parity is taken, even when held or repeated', () => {
+  const negative = parseNegative(negativeNal(), 8, 8);
+  assert.ok(negative);
+  const fields = new Fields(8, 4);
+  const marks = [{ ...f(0, 0), negative }, { ...m(1, REPEAT, 1, 1), negative }, { ...f(2, 0), negative: null }, f(3, 1)];
+  const recording = { width: 8, track: { height: 8 }, progressive: true, marks, batches: [{ first: 0, count: 4 }] } as Recording;
+  const store = new BatchedPictures(recording, fields, () => new Uint8Array(4 * fields.frameSize).fill(20));
+  const plain = new Uint8Array(fields.size).fill(20);
+  const restored = plain.slice();
+  for (const i of [10, 11, 20, 21]) restored[i] = 235;
+  for (const i of [0, 0, 1, 2, 3, 1]) assert.deepEqual(store.picture(i), i < 2 ? restored : plain);
 });
 
 test('moving a picture half a line, and weaving', () => {

@@ -14,6 +14,7 @@
  * received: the lines in between were made up from them by the recorder.
  */
 import { type Codec, eachNal, nalType } from './hevc.ts';
+import { type Negative, parseNegative } from './negative.ts';
 
 export const UPPER = 0;
 export const LOWER = 1;
@@ -31,6 +32,8 @@ export interface Mark {
   kind: Kind;
   field: number;
   epoch: number;
+  /** Absent on ordinary pictures, null on a damaged or unknown negative notice. */
+  negative?: Negative | null;
 }
 
 // HEVC NAL and SEI constants (ITU-T H.265 Table 7-1 / Annex D).
@@ -132,12 +135,15 @@ export function parseMark(nal: Uint8Array, codec: Codec = 'hevc'): Mark | null {
 export class MarkReader {
   readonly marks: (Mark | null)[] = [];
   private pending: Mark | null = null;
+  private negative: Negative | null | undefined;
   private readonly lengthSize: number;
   private readonly codec: Codec;
+  private readonly picture?: { width: number; height: number };
 
-  constructor(lengthSize: number, codec: Codec = 'hevc') {
+  constructor(lengthSize: number, codec: Codec = 'hevc', picture?: { width: number; height: number }) {
     this.lengthSize = lengthSize;
     this.codec = codec;
+    this.picture = picture;
   }
 
   /** False when the sample's NAL lengths do not fit it. */
@@ -147,11 +153,18 @@ export class MarkReader {
       if (isSei(nal, this.codec)) {
         const mark = parseMark(nal, this.codec);
         if (mark) this.pending = mark;
+        else if (this.codec === 'h264' && this.picture) {
+          const mask = parseNegative(nal, this.picture.width, this.picture.height);
+          // Two instructions for the same picture are ambiguous. Leave it alone.
+          if (mask !== undefined) this.negative = this.negative === undefined ? mask : null;
+        }
         return;
       }
       if (this.isFirstSlice(nal)) {
+        if (this.pending && this.negative !== undefined) this.pending.negative = this.negative;
         this.marks.push(this.pending);
         this.pending = null;
+        this.negative = undefined;
       }
     });
   }

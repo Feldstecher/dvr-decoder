@@ -1,6 +1,7 @@
 /** Turns the planned field periods into frames of twice the height, pulled one at a time. */
 import { Fields, LOWER, UPPER } from './fields.ts';
 import type { Mark } from './marks.ts';
+import { restoreNegative } from './negative.ts';
 import type { Parity, Plan, Slot } from './plan.ts';
 import { type Batch, pictureBytes, type Recording } from './recording.ts';
 import { RecordingError } from './source.ts';
@@ -57,6 +58,13 @@ export class BatchedPictures implements PictureStore {
       if (data.length !== batch.count * this.size) {
         const got = Math.floor(data.length / this.size);
         throw new RecordingError(`Decoded ${got} frames, but the file header lists ${batch.count}.`);
+      }
+      // Restore once per decode. Multiple output periods can read the same picture.
+      if (this.marks) {
+        for (let i = 0; i < batch.count; i++) {
+          const mask = this.marks[batch.first + i]?.negative;
+          if (mask) restoreNegative(data.subarray(i * this.size, (i + 1) * this.size), this.fields.w, mask);
+        }
       }
       this.data = data;
       this.held = batchIndex;
