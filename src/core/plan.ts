@@ -85,11 +85,17 @@ function pyRound(x: number): number {
   return floor % 2 === 0 ? floor : floor + 1;
 }
 
-/** Do the fields after picture i alternate on from it? If not, picture i may be a lone wrong one. */
-function paritySettled(marks: (Mark | null)[], i: number, ahead = 4): boolean {
-  const run = marks.slice(i, i + ahead + 1);
-  const first = marks[i]!.lines;
-  return run.length === ahead + 1 && run.every((m, k) => m !== null && m.kind === FIELD && m.lines === (first ^ (k & 1)));
+/** Confirm the new parity with four more fields. A held picture can restore parity on its own. */
+function paritySettled(marks: (Mark | null)[], spans: number[], i: number): boolean {
+  const end = i + 4;
+  if (end >= marks.length) return false;
+  let expected = marks[i]!.lines;
+  for (let j = i; j <= end; j++) {
+    const mark = marks[j];
+    if (spans[j] !== 1 || mark?.kind !== FIELD || mark.lines !== expected) return false;
+    expected ^= 1;
+  }
+  return true;
 }
 
 /**
@@ -140,9 +146,8 @@ export function planSlots(marks: (Mark | null)[], spans: number[], firstGuess: P
       put(i, 'as-is', mark.lines); // shifted automatically when parity doesn't match
     } else {
       const parityCollision = want !== null && isKnownParity(mark.lines) && mark.lines !== want;
-      // The parity can also flip for good while the field numbers count on. Without an inserted field every
-      // picture from there on would be shifted, which blurs it.
-      if (parityCollision && (isFieldJump(last, mark) || paritySettled(marks, i))) {
+      // A lasting flip can blur every subsequent field even when the counter keeps counting.
+      if (parityCollision && (isFieldJump(last, mark) || paritySettled(marks, spans, i))) {
         slots.push({ picture: i, parity: want!, make: 'insert' });
         counts.insert++;
         want = (want! ^ 1) as Parity;
@@ -193,6 +198,6 @@ export function describe(marks: (Mark | null)[], spans: number[], plan: Plan): s
     `${lines[NOLINES]} without field lines), ${kinds[REPEAT]} repeats, ${kinds[BLACK]} black, ${kinds[NOTICE]} of the notice; ` +
     `${jumps} places where the field numbers do not count on; ${held} held field periods\n` +
     `output: ${firstField} field first, ${c['as-is']} periods as recorded, ` +
-    `${c.shift} moved half a line, ${c.insert} put in at a cut, ${c.black} black, ${c.notice} notice pictures left out`
+    `${c.shift} moved half a line, ${c.insert} inserted, ${c.black} black, ${c.notice} notice pictures left out`
   );
 }
