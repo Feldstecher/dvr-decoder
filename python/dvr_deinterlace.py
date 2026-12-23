@@ -153,6 +153,14 @@ def is_field_jump(prev, cur):
     return not is_consecutive_field(prev, cur)
 
 
+def parity_settled(marks, i, ahead=4):
+    """Do the fields after picture i alternate on from it? If not, picture i may be a lone wrong one."""
+    run = marks[i : i + ahead + 1]
+    return len(run) == ahead + 1 and all(
+        m is not None and m.kind == FIELD and m.lines == marks[i].lines ^ (k & 1) for k, m in enumerate(run)
+    )
+
+
 def plan_slots(marks, spans, first_guess=None):
     """What goes into each field period of the output.
 
@@ -197,7 +205,9 @@ def plan_slots(marks, spans, first_guess=None):
             put(i, "as-is", mark.lines)  # shifted automatically when parity doesn't match
         else:
             parity_collision = want is not None and mark.lines in (UPPER, LOWER) and mark.lines != want
-            if is_field_jump(last, mark) and parity_collision:
+            # The parity can also flip for good while the field numbers count on. Without an inserted field every
+            # picture from there on would be shifted, which blurs it.
+            if parity_collision and (is_field_jump(last, mark) or parity_settled(marks, i)):
                 slots.append((i, want, "insert"))
                 counts["insert"] += 1
                 want ^= 1
@@ -662,6 +672,16 @@ def selftest():
     marks = [field_mark(1, 0), field_mark(2, 1), field_mark(5, 0), field_mark(6, 1)]
     order, slots, c = plan_slots(marks, [1] * 4)
     check(alternating(slots) and len(slots) == 4 and c["insert"] == 0 and c["shift"] == 0)
+
+    # Parity flips for good while the field numbers count on: one insert, then as recorded again.
+    marks = [field_mark(k, int(c)) for k, c in enumerate("01010110001010101")]
+    order, slots, c = plan_slots(marks, [1] * 17)
+    check(alternating(slots) and c["insert"] == 1 and c["shift"] == 2)
+
+    # A lone wrong parity is only shifted.
+    marks = [field_mark(k, int(c)) for k, c in enumerate("01010001010101")]
+    order, slots, c = plan_slots(marks, [1] * 14)
+    check(alternating(slots) and c["insert"] == 0 and c["shift"] == 1)
 
     # Decoder restart with the same parity again.
     marks = [field_mark(1, 0), field_mark(2, 1, 1), field_mark(0, 1, 2), field_mark(1, 0, 2)]

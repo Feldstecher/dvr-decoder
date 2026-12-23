@@ -21,7 +21,7 @@ To handle this cleanly, the recorder embeds a **field mark** with each frame as 
 | 8 hex digits | Decoder field counter |
 | 8 hex digits | Decoder epoch (field numbers increment by 1 within an epoch; any other step marks a cut) |
 
-Using these marks, the decoder plans what goes into each output field slot: omit any leading notice card pictures (while still decoding the card so the first footage picture decodes cleanly), keep normal fields as recorded, shift a repeated frame by half a line when it lands on the opposite parity, output black, or insert a shifted extra field when a cut leaves two same-parity fields side by side. Older recordings made before field marks existed fall back to estimating the starting field order from the image itself, which stays accurate only until the first repeated or dropped frame.
+Using these marks, the decoder plans what goes into each output field slot: omit any leading notice card pictures (while still decoding the card so the first footage picture decodes cleanly), keep normal fields as recorded, shift a repeated frame by half a line when it lands on the opposite parity, output black, or insert a shifted extra field when a cut or a lasting parity flip leaves two same-parity fields side by side. Older recordings made before field marks existed fall back to estimating the starting field order from the image itself, which stays accurate only until the first repeated or dropped frame.
 
 ## Web app
 

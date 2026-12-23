@@ -65,6 +65,16 @@ test('a decoder restart with the same parity again gets one period put in', () =
   assert.equal(plan.counts.insert, 1);
 });
 
+test('a lasting parity flip without a cut gets one period put in, a lone wrong parity is only moved', () => {
+  const plan = (parities: string) => planSlots([...parities].map((c, k) => f(k, Number(c) as Lines)), ones(parities.length));
+  const flip = plan('01010110001010101');
+  assert.ok(alternating(flip.slots));
+  assert.deepEqual([flip.counts.insert, flip.counts.shift], [1, 2]);
+  const lone = plan('01010001010101');
+  assert.ok(alternating(lone.slots));
+  assert.deepEqual([lone.counts.insert, lone.counts.shift], [0, 1]);
+});
+
 test('field numbers the decoder calls unknown count as a cut', () => {
   const plan = planSlots([f(1, 0), f(2, 1), f(0x80000003, 1), f(0x80000004, 1)], ones(4));
   assert.ok(alternating(plan.slots));

@@ -85,6 +85,13 @@ function pyRound(x: number): number {
   return floor % 2 === 0 ? floor : floor + 1;
 }
 
+/** Do the fields after picture i alternate on from it? If not, picture i may be a lone wrong one. */
+function paritySettled(marks: (Mark | null)[], i: number, ahead = 4): boolean {
+  const run = marks.slice(i, i + ahead + 1);
+  const first = marks[i]!.lines;
+  return run.length === ahead + 1 && run.every((m, k) => m !== null && m.kind === FIELD && m.lines === (first ^ (k & 1)));
+}
+
 /**
  * Plans which picture goes into each field period of the output.
  *
@@ -133,7 +140,9 @@ export function planSlots(marks: (Mark | null)[], spans: number[], firstGuess: P
       put(i, 'as-is', mark.lines); // shifted automatically when parity doesn't match
     } else {
       const parityCollision = want !== null && isKnownParity(mark.lines) && mark.lines !== want;
-      if (isFieldJump(last, mark) && parityCollision) {
+      // The parity can also flip for good while the field numbers count on. Without an inserted field every
+      // picture from there on would be shifted, which blurs it.
+      if (parityCollision && (isFieldJump(last, mark) || paritySettled(marks, i))) {
         slots.push({ picture: i, parity: want!, make: 'insert' });
         counts.insert++;
         want = (want! ^ 1) as Parity;
